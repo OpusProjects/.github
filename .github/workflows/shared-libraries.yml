@@ -26,7 +26,9 @@ name: Shared libraries
 #
 # Everything runs as github-actions[bot] with GITHUB_TOKEN. GitHub starts no
 # CI by itself from what that token pushes, so the product's build.yaml is
-# dispatched on the branch, as release.yml does for the release PR.
+# dispatched on the branch, as release.yml does for the release PR. In a public
+# repository GitHub can also start a run of its own that waits for a person to
+# approve it, and that is left to a person.
 
 on:
   workflow_call:
@@ -263,6 +265,7 @@ jobs:
             echo "- If it changes what a person sees, give this a \`feat\` or \`fix\` title: it is the CHANGELOG line"
             echo "- A newer release updates this pull request, unless somebody adds a commit to the branch"
             echo "- Closed without merging, it is not opened again for $TAG"
+            echo "- If a CI run in it waits for approval, approve it: until then GitHub does not let this be merged"
             echo
             # GitHub takes 65536 characters at most
             if [ "$(wc -m < "$RUNNER_TEMP/notes.md")" -gt 60000 ]; then
