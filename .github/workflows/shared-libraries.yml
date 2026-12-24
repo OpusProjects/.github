@@ -1,0 +1,304 @@
+name: Shared libraries
+
+# Moves a product to the latest release of what the products share: the Rust
+# crates of https://github.com/OpusProjects/libs and the web packages of
+# https://github.com/OpusProjects/ui. Each product calls it from a small
+# workflow of its own, once a day:
+#
+#   jobs:
+#     move:
+#       permissions:
+#         contents: write
+#         pull-requests: write
+#         actions: write
+#       uses: OpusProjects/.github/.github/workflows/shared-libraries.yml@main
+#
+# For each library with a newer release it keeps ONE pull request open, on a
+# branch that is always the same (build/libs, build/ui). Dependabot cannot do
+# this: it opens one pull request per crate, and all the crates have to name
+# the same tag; and it does not follow the address of a file in a release,
+# which is how the web packages are installed.
+#
+# It never merges, and it leaves alone what a person decided:
+#   - a commit that somebody added to the branch is never overwritten
+#   - a pull request that was closed is not opened again for that release
+#   - nothing moves to an older version, nor to a pre-release
+#
+# Everything runs as github-actions[bot] with GITHUB_TOKEN. GitHub starts no
+# CI by itself from what that token pushes, so the product's build.yaml is
+# dispatched on the branch, as release.yml does for the release PR.
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  move:
+    name: ${{ matrix.library }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # pushing the branch
+      pull-requests: write
+      actions: write # dispatching CI on the branch
+    strategy:
+      # One library that cannot be moved must not hold back the other
+      fail-fast: false
+      matrix:
+        library: [libs, ui]
+    # Two runs at once would push to the same branch
+    concurrency:
+      group: shared-libraries-${{ matrix.library }}
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: bash # with pipefail, which the default shell does not set
+    env:
+      LIBRARY: ${{ matrix.library }}
+      SOURCE: https://github.com/OpusProjects/${{ matrix.library }}
+      BRANCH: build/${{ matrix.library }}
+    steps:
+      # Always main, wherever the run was started from, and its whole history:
+      # the branch is compared with it
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      # Reads the version the product uses and the latest release. Its output
+      # `tag` is the release to move to, and is empty when there is none.
+      - name: Look for a newer release
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          nothing() { echo "$LIBRARY: $1"; echo "$LIBRARY: $1" >> "$GITHUB_STEP_SUMMARY"; exit 0; }
+
+          # The versions the product names, one per line, without the v. More
+          # than one when somebody moved only a part.
+          if [ "$LIBRARY" = libs ]; then
+            USES="$(git ls-files -z -- 'Cargo.toml' '*/Cargo.toml' \
+              | xargs -0r grep -hE '^[^#]*git *= *"https://github\.com/OpusProjects/libs"' || true)"
+            VERSION='s/.*tag *= *"v([^"]+)".*/\1/p'
+          else
+            USES="$(jq -r '(.dependencies // {}) + (.devDependencies // {}) | to_entries[]
+              | select(.key == "@opusprojects/ui" or .key == "@opusprojects/console") | .value' \
+              ui/package.json 2>/dev/null || true)"
+            VERSION='s#^https://github\.com/OpusProjects/ui/releases/download/v([^/]+)/.*#\1#p'
+          fi
+          [ -n "$USES" ] || nothing "this repository does not use it"
+          CURRENT="$(sed -nE "$VERSION" <<<"$USES")"
+          if [ "$(wc -l <<<"$USES")" != "$(grep -c . <<<"$CURRENT")" ]; then
+            nothing "something in it is not taken from a release, so it is left as it is"
+          fi
+
+          # Only vX.Y.Z, so never a draft nor a pre-release
+          gh api "repos/OpusProjects/$LIBRARY/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          LATEST="$(jq -r '[.[] | select((.draft or .prerelease | not)
+              and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))) | .tag_name[1:]]
+            | max_by(split(".") | map(tonumber)) // empty' "$RUNNER_TEMP/releases.json")"
+          [ -n "$LATEST" ] || nothing "it has no release"
+
+          # Lowest first. sort -V puts "~" before the end of the text, and so
+          # 1.0.0-rc.1 before 1.0.0, as SemVer does.
+          in_order() { tr -- '-' '~' | sort -V | tr -- '~' '-'; }
+          OLDEST="$(in_order <<<"$CURRENT" | head -n 1)"
+          NEWEST="$(printf '%s\n%s\n' "$CURRENT" "$LATEST" | in_order | tail -n 1)"
+          [ "$NEWEST" = "$LATEST" ] || nothing "v$NEWEST is in use, newer than the latest release v$LATEST"
+          [ "$OLDEST" != "$LATEST" ] || nothing "v$LATEST is in use and is the latest release: nothing to do"
+
+          # The packages are attached to the release after it is published
+          if [ "$LIBRARY" = ui ]; then
+            for NAME in ui console; do
+              jq -e --arg tag "v$LATEST" --arg file "opusprojects-$NAME-$LATEST.tgz" \
+                'any(.[] | select(.tag_name == $tag) | .assets[]; .name == $file and .state == "uploaded")' \
+                "$RUNNER_TEMP/releases.json" > /dev/null \
+                || nothing "v$LATEST has no opusprojects-$NAME-$LATEST.tgz yet: the next run looks again"
+            done
+          fi
+
+          echo "$LIBRARY: from v$OLDEST to v$LATEST"
+          echo "from=$OLDEST" >> "$GITHUB_OUTPUT"
+          echo "tag=v$LATEST" >> "$GITHUB_OUTPUT"
+
+      # Decides what is left to do from the pull requests and the branch as
+      # they are now. Outputs: `go`, whether a person left it to this workflow;
+      # `build`, whether the branch has to be made (again); `head`, the commit
+      # it is at; `pr`, the open pull request.
+      - name: Look at the branch and its pull request
+        id: branch
+        if: steps.release.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          leave() { echo "$LIBRARY: $1"; echo "$LIBRARY: $1" >> "$GITHUB_STEP_SUMMARY"; exit 0; }
+          BOT='41898282+github-actions[bot]@users.noreply.github.com'
+
+          # Not the ones of forks, whose branch can have the same name
+          gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --state all --limit 100 \
+            --json number,state,body,isCrossRepository \
+            --jq '[.[] | select(.isCrossRepository | not)]' > "$RUNNER_TEMP/prs.json"
+          PR="$(jq -r '[.[] | select(.state == "OPEN")][0].number // empty' "$RUNNER_TEMP/prs.json")"
+
+          # Which release a pull request is for is in the last line of its
+          # body, since its title can be edited
+          if [ -z "$PR" ]; then
+            DONE="$(jq -r --arg mark "<!-- shared-libraries: $LIBRARY $TAG -->" \
+              '[.[] | select(.body | split("\n") | any(rtrimstr("\r") == $mark))][0].number // empty' \
+              "$RUNNER_TEMP/prs.json")"
+            [ -z "$DONE" ] || leave "#$DONE was for $TAG and is closed, so it is not opened again. Reopen it to have $TAG."
+          fi
+
+          BUILD=true
+          HEAD="$(git rev-parse --verify --quiet "refs/remotes/origin/$BRANCH" || true)"
+          if [ -n "$HEAD" ]; then
+            # An amended commit keeps its author, so the committer is asked too
+            OTHERS="$(git log --format='%ae%n%ce' "origin/main..$HEAD" | grep -vxF "$BOT" || true)"
+            if [ -n "$OTHERS" ]; then
+              leave "$BRANCH has a commit that is not of this workflow, so it is left as it is."
+            fi
+            # It is made again for a newer release, or when it no longer
+            # merges into main; not at every change of main
+            if [ "$(git log -1 --format=%s "$HEAD")" = "build: move to $LIBRARY $TAG" ] \
+              && git merge-tree --write-tree origin/main "$HEAD" > /dev/null; then
+              BUILD=false
+              echo "$LIBRARY: $BRANCH is already at $TAG"
+            fi
+          fi
+          {
+            echo "go=true"
+            echo "build=$BUILD"
+            echo "head=$HEAD"
+            echo "pr=$PR"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.branch.outputs.build == 'true' && matrix.library == 'libs'
+
+      # Newer than the 22 that builds the products: the npm of 22 takes the
+      # `libc` of every package that has one out of the lockfile
+      - uses: actions/setup-node@v7
+        if: steps.branch.outputs.build == 'true' && matrix.library == 'ui'
+        with:
+          node-version: 24
+
+      # Only the crates that come from libs are updated, whichever of them the
+      # product has; another crate moves only when the new ones ask for it.
+      - name: Move the crates
+        if: steps.branch.outputs.build == 'true' && matrix.library == 'libs'
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          git ls-files -z -- 'Cargo.toml' '*/Cargo.toml' | xargs -0 sed -i -E \
+            '/^[^#]*git *= *"https:\/\/github\.com\/OpusProjects\/libs"/s/(tag *= *")v[^"]+"/\1'"$TAG"'"/'
+          CRATES=()
+          while read -r CRATE; do CRATES+=(-p "$CRATE"); done < <(awk -F '"' '
+            /^name = /   { name = $2 }
+            /^source = / && $2 ~ /^git\+https:\/\/github\.com\/OpusProjects\/libs\?/ { print name }
+          ' Cargo.lock)
+          cargo update "${CRATES[@]}"
+
+      # Only the lockfile, and running nothing of what the packages bring
+      - name: Move the packages
+        if: steps.branch.outputs.build == 'true' && matrix.library == 'ui'
+        working-directory: ui
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          sed -i -E 's#("https://github\.com/OpusProjects/ui/releases/download/)v[^/]+/(opusprojects-(ui|console))-[^"]+\.tgz"#\1'"$TAG"'/\2-'"${TAG#v}"'.tgz"#' package.json
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+
+      - name: Push the branch
+        if: steps.branch.outputs.build == 'true'
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          HEAD: ${{ steps.branch.outputs.head }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git diff --stat
+          git switch --quiet --force-create "$BRANCH"
+          git commit --quiet --all --message "build: move to $LIBRARY $TAG"
+          # Refused if somebody pushed to it since it was looked at
+          git push --force-with-lease="refs/heads/$BRANCH:$HEAD" origin "HEAD:refs/heads/$BRANCH"
+
+      # The notes are written in another repository: they only ever go through
+      # files. A squash merge makes the body the message of the commit, which
+      # release-please reads, so they are quoted: a "BREAKING CHANGE:" of the
+      # library must not count as one of the product. In them, #12 is an issue
+      # of the library, and an @name must not notify anybody.
+      - name: Open or update the pull request
+        if: steps.branch.outputs.go == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FROM: ${{ steps.release.outputs.from }}
+          TAG: ${{ steps.release.outputs.tag }}
+          PR: ${{ steps.branch.outputs.pr }}
+        run: |
+          MARK="<!-- shared-libraries: $LIBRARY $TAG -->"
+          TITLE="build: move to $LIBRARY $TAG"
+          if [ -n "$PR" ] && jq -e --argjson pr "$PR" --arg mark "$MARK" \
+            'any(.[] | select(.number == $pr); .body | split("\n") | any(rtrimstr("\r") == $mark))' \
+            "$RUNNER_TEMP/prs.json" > /dev/null; then
+            echo "$LIBRARY: #$PR is already for $TAG"
+            exit 0
+          fi
+
+          # Of every release since the one in use, newest first
+          jq -r --arg from "$FROM" --arg to "${TAG#v}" '
+            def version: split("-")[0] | split(".") | map(tonumber);
+            [.[] | select((.draft or .prerelease | not) and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")))
+              | . + {version: (.tag_name[1:] | version)}
+              | select(.version > ($from | version) and .version <= ($to | version))]
+            | sort_by(.version) | reverse | .[] | "**\(.tag_name)**\n\n\(.body // "")\n"
+          ' "$RUNNER_TEMP/releases.json" | tr -d '\r' | sed -E \
+            -e 's|(^\|[^][[:alnum:]_/#&])#([0-9]+)|\1OpusProjects/'"$LIBRARY"'#\2|g' \
+            -e 's/@/@\xe2\x80\x8b/g' \
+            -e 's/^/> /' > "$RUNNER_TEMP/notes.md"
+          {
+            echo "Moves to [$LIBRARY $TAG]($SOURCE/releases/tag/$TAG), from v$FROM."
+            echo
+            echo "- If it changes what a person sees, give this a \`feat\` or \`fix\` title: it is the CHANGELOG line"
+            echo "- A newer release updates this pull request, unless somebody adds a commit to the branch"
+            echo "- Closed without merging, it is not opened again for $TAG"
+            echo
+            # GitHub takes 65536 characters at most
+            if [ "$(wc -m < "$RUNNER_TEMP/notes.md")" -gt 60000 ]; then
+              echo "The notes are too long to be here: see [the releases]($SOURCE/releases)."
+            else
+              cat "$RUNNER_TEMP/notes.md"
+            fi
+            echo
+            echo "$MARK"
+          } > "$RUNNER_TEMP/body.md"
+
+          if [ -n "$PR" ]; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/pulls/$PR" \
+              -f title="$TITLE" -F body=@"$RUNNER_TEMP/body.md" --jq .html_url
+          else
+            gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" \
+              --title "$TITLE" --body-file "$RUNNER_TEMP/body.md"
+          fi | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # The required checks have to be on the head commit of the pull request.
+      # Asked at every run, so a run that was cut short after its push is
+      # finished by the next one.
+      - name: Run CI on the pull request
+        if: steps.branch.outputs.go == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUILD: ${{ steps.branch.outputs.build }}
+          HEAD: ${{ steps.branch.outputs.head }}
+        run: |
+          if [ "$BUILD" != true ]; then
+            RUNS="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build.yaml/runs?event=workflow_dispatch&head_sha=$HEAD" \
+              --jq .total_count)"
+            if [ "$RUNS" != 0 ]; then
+              echo "$LIBRARY: CI already ran on $HEAD: nothing to do"
+              exit 0
+            fi
+          fi
+          gh workflow run build.yaml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
+          echo "CI dispatched on $BRANCH"
